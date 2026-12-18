@@ -905,13 +905,21 @@
       const key = dayKey(date);
       const events = state.appointments.filter(a => dayKey(a.starts_at) === key && a.status !== 'cancelled').map(a => ({ ...a, type: 'appointment' }));
       const blocks = blocksOnDay(key);
-      const body = [...events, ...blocks].sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at)).map(event => {
+      const placed = [...events, ...blocks].sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at)).map(event => {
         const s = new Date(event.starts_at), e = new Date(event.ends_at);
         const startMin = event.type === 'block' ? Math.max(event.dayStartMin, min) : s.getHours() * 60 + s.getMinutes();
         const endMin = event.type === 'block' ? Math.min(event.dayEndMin, max) : e.getHours() * 60 + e.getMinutes();
-        const top = Math.max(0, (startMin - min) * CAL_PX_PER_MIN);
         const height = Math.max(28, (endMin - startMin) * CAL_PX_PER_MIN);
-        const style = `top:${top}px;height:${height}px`;
+        return { event, startMin, endMin, height, visEnd: startMin + height / CAL_PX_PER_MIN };
+      });
+      layoutCalendarLanes(placed);
+      const body = placed.map(({ event, startMin, height, lane, lanes }) => {
+        const e = new Date(event.ends_at);
+        const top = Math.max(0, (startMin - min) * CAL_PX_PER_MIN);
+        // Überschneidungen (privater Eintrag neben einem Kundentermin)
+        // stehen nebeneinander statt übereinander.
+        const laneStyle = lanes > 1 ? `;left:calc(${(lane * 100 / lanes).toFixed(3)}% + .2rem);right:auto;width:calc(${(100 / lanes).toFixed(3)}% - .4rem)` : '';
+        const style = `top:${top}px;height:${height}px${laneStyle}`;
         const time = event.multiDay
           ? `<time>${fmt(event.starts_at, { day: '2-digit', month: '2-digit' })}–${fmt(new Date(e - 1), { day: '2-digit', month: '2-digit' })}</time>`
           : `<time>${fmt(event.starts_at, { hour: '2-digit', minute: '2-digit' })}–${fmt(event.ends_at, { hour: '2-digit', minute: '2-digit' })}</time>`;
@@ -950,6 +958,33 @@
     attachCalendarGapHandlers(min, max);
   }
 
+  // Teilt sich überschneidende Einträge eines Tages auf Spalten auf:
+  // jede Gruppe zusammenhängender Überschneidungen erhält so viele Spalten,
+  // wie gleichzeitig belegt sind (lane = Spalte, lanes = Anzahl).
+  function layoutCalendarLanes(items) {
+    let group = [], laneEnds = [], groupEnd = -Infinity;
+    const flush = () => { group.forEach(item => { item.lanes = laneEnds.length; }); group = []; laneEnds = []; };
+    items.forEach(item => {
+      if (item.startMin >= groupEnd) { flush(); groupEnd = -Infinity; }
+      let lane = laneEnds.findIndex(end => end <= item.startMin);
+      if (lane < 0) { lane = laneEnds.length; laneEnds.push(item.visEnd); } else laneEnds[lane] = item.visEnd;
+      item.lane = lane;
+      group.push(item);
+      groupEnd = Math.max(groupEnd, item.visEnd);
+    });
+    flush();
+  }
+
+  // Private Einträge von Liliane dürfen sich mit allem überschneiden
+  // (Kundentermine, andere private Einträge, Sperrzeiten). Kundentermine
+  // kollidieren nur mit Kundenterminen und Sperrzeiten -- gleich wie die
+  // DB-Constraint appointments_no_overlap (where not is_private).
+  function appointmentCollides(appointment, newStart, newEnd) {
+    if (appointment.is_private) return false;
+    return state.appointments.some(a => a.id !== appointment.id && !a.is_private && a.status !== 'cancelled' && newStart < new Date(a.ends_at) && newEnd > new Date(a.starts_at))
+      || state.blocks.some(b => newStart < new Date(b.ends_at) && newEnd > new Date(b.starts_at));
+  }
+
   // Sperrzeiten, die einen Tag berühren -- auch mehrtägige (Ferien), auf
   // den Tag zugeschnitten (Minuten ab Mitternacht, Tagesende = 1440).
   function blocksOnDay(key) {
@@ -966,8 +1001,9 @@
   // Grenzen beim Verlängern/Verkürzen und für freie Lücken.
   function busyRangesOfDay(key, excludeId = null) {
     const toMin = value => { const d = new Date(value); return d.getHours() * 60 + d.getMinutes(); };
+    if (excludeId && state.appointments.find(a => a.id === excludeId)?.is_private) return [];
     return [
-      ...state.appointments.filter(a => a.id !== excludeId && a.status !== 'cancelled' && dayKey(a.starts_at) === key)
+      ...state.appointments.filter(a => a.id !== excludeId && !a.is_private && a.status !== 'cancelled' && dayKey(a.starts_at) === key)
         .map(item => ({ start: toMin(item.starts_at), end: dayKey(item.ends_at) === key ? toMin(item.ends_at) : 24 * 60 })),
       ...blocksOnDay(key).map(b => ({ start: b.dayStartMin, end: b.dayEndMin }))
     ];
@@ -1112,8 +1148,7 @@
   function cancelResize() { closeModal('resize-confirm-modal'); renderCalendar(); }
 
   async function saveResize(appointment, newStart, newEnd, canEmail, mode = 'resize') {
-    const conflict = state.appointments.some(a => a.id !== appointment.id && a.status !== 'cancelled' && newStart < new Date(a.ends_at) && newEnd > new Date(a.starts_at))
-      || state.blocks.some(b => newStart < new Date(b.ends_at) && newEnd > new Date(b.starts_at));
+    const conflict = appointmentCollides(appointment, newStart, newEnd);
     if (conflict) { $('resize-confirm-message').textContent = 'Termin kollidiert mit einem bestehenden Termin oder einer Sperrzeit.'; return; }
     $('resize-confirm-ok').disabled = true;
     const result = await db.from('appointments').update({ starts_at: newStart.toISOString(), ends_at: newEnd.toISOString() }).eq('id', appointment.id);
@@ -1443,8 +1478,7 @@
     newStart.setMinutes(minutesOfDay);
     if (newStart.getTime() === oldStart.getTime()) { renderCalendar(); return; }
     const newEnd = new Date(newStart.getTime() + (new Date(appointment.ends_at) - oldStart));
-    const conflict = state.appointments.some(a => a.id !== appointmentId && a.status !== 'cancelled' && newStart < new Date(a.ends_at) && newEnd > new Date(a.starts_at))
-      || state.blocks.some(b => newStart < new Date(b.ends_at) && newEnd > new Date(b.starts_at));
+    const conflict = appointmentCollides(appointment, newStart, newEnd);
     if (conflict) { renderCalendar(); toast('Termin kollidiert mit einem bestehenden Termin oder einer Sperrzeit.'); return; }
     openResizeConfirm(appointment, newStart, newEnd, 'move');
   }
@@ -2536,8 +2570,8 @@
     const from = outside ? 7 * 60 : toMin(opening[0]);
     const until = outside ? 22 * 60 : toMin(opening[1]);
     const now = new Date();
-    const busy = [
-      ...state.appointments.filter(a => a.id !== appointment.id && a.status !== 'cancelled'),
+    const busy = appointment.is_private ? [] : [
+      ...state.appointments.filter(a => a.id !== appointment.id && !a.is_private && a.status !== 'cancelled'),
       ...state.blocks
     ].map(item => [new Date(item.starts_at), new Date(item.ends_at)]);
     const starts = [];
@@ -2590,7 +2624,7 @@
     const item = id ? state.appointments.find(a => a.id === id) : null;
     $('appointment-modal-title').textContent = item ? 'Termin bearbeiten' : 'Termin eintragen';
     $('appointment-id').value = item?.id || '';
-    $('appointment-kind').value = item?.is_private ? 'private' : 'customer';
+    $('appointment-kind').value = item?.is_private || preset?.private ? 'private' : 'customer';
     const serviceId = item?.service_id || state.services[0]?.id || '';
     $('appointment-service').value = serviceId;
     fillPriceItemSelect(serviceId, item?.price_item_id || '');
@@ -2609,6 +2643,7 @@
     $('delete-appointment').hidden = !item || item.status === 'cancelled';
     updateNotifyField(item);
     $('move-appointment').hidden = !item || item.status !== 'booked';
+    $('add-private-parallel').hidden = !item || item.is_private || item.status === 'cancelled';
     $('move-panel').hidden = true;
     moveAppointmentId = null;
     moveWeek = null;
@@ -3379,6 +3414,13 @@
     }, 200);
   });
   $('appointment-kind').onchange = () => { togglePrivateFields(); updateNotifyField(); };
+  // Privaten Eintrag zur gleichen Zeit wie den offenen Kundentermin anlegen.
+  $('add-private-parallel').onclick = () => {
+    const item = state.appointments.find(a => a.id === $('appointment-id').value);
+    if (!item) return;
+    closeModal('appointment-modal');
+    openAppointment(null, { start: new Date(item.starts_at), duration: Math.round((new Date(item.ends_at) - new Date(item.starts_at)) / 60000), private: true });
+  };
   $('appointment-start').addEventListener('change', () => { if (!$('appointment-id').value) updateNotifyField(null); });
   $('appointment-service').onchange = () => { fillPriceItemSelect($('appointment-service').value); fillDurationSelect(defaultDurationMinutes($('appointment-service').value, '')); };
   $('appointment-price-item').onchange = () => fillDurationSelect(defaultDurationMinutes($('appointment-service').value, $('appointment-price-item').value));
